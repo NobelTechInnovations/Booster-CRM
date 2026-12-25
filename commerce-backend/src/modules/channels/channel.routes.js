@@ -35,6 +35,7 @@ import {
   buildAmazonLoginRedirectUrl,
   completeAmazonConnection,
   createAmazonPendingState,
+  getAmazonSetup,
   syncAmazonData,
 } from "./amazon.service.js";
 import {
@@ -531,6 +532,14 @@ channelRoutes.get(
     successUrl.searchParams.set("channelId", String(channel._id));
 
     res.redirect(successUrl.toString());
+  }),
+);
+
+channelRoutes.get(
+  "/amazon/setup",
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    res.json(await getAmazonSetup(req.auth.companyId));
   }),
 );
 

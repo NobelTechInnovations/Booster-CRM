@@ -3,6 +3,7 @@ import { Channel } from "../models/channel.model.js";
 import { memory } from "../repositories/memory-store.js";
 import { syncShopifyData } from "../modules/channels/shopify.service.js";
 import { syncOyklaneData } from "../modules/channels/oyklane.service.js";
+import { syncAmazonData } from "../modules/channels/amazon.service.js";
 import { primaryChannels } from "../repositories/channel.repo.js";
 
 /**
@@ -47,6 +48,17 @@ export async function runShopifySyncJob() {
         await syncOyklaneData({ channelId: channel._id || channel.id, companyId: channel.companyId });
       } catch (err) {
         console.error(`[Job] Oyklane sync failed for ${channel.shop}:`, err.message);
+      }
+    }
+
+    const amazonChannels = isMongoConnected()
+      ? await Channel.find({ provider: "amazon", status: "connected" }).lean()
+      : [...memory.channels.values()].filter((ch) => ch.provider === "amazon" && ch.status === "connected");
+    for (const channel of amazonChannels) {
+      try {
+        await syncAmazonData({ channelId: channel._id || channel.id, companyId: channel.companyId });
+      } catch (err) {
+        console.error(`[Job] Amazon sync failed for ${channel.shop}:`, err.message);
       }
     }
   } catch (error) {

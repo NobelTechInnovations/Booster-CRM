@@ -45,6 +45,11 @@ export const env = {
   },
   amazon: {
     appUrl: process.env.AMAZON_APP_URL || process.env.SHOPIFY_APP_URL || `http://localhost:${process.env.PORT || 4000}`,
+    // Shared Amazon SP-API app. A brand can still save its own in the panel.
+    applicationId: process.env.AMAZON_SPAPI_APP_ID || "",
+    clientId: process.env.AMAZON_LWA_CLIENT_ID || "",
+    clientSecret: process.env.AMAZON_LWA_CLIENT_SECRET || "",
+    draftMode: process.env.AMAZON_SPAPI_DRAFT !== "false",
   },
   meta: {
     appId: process.env.META_APP_ID || "",

@@ -73,6 +73,7 @@ import {
 import {
   clearSession,
   createAmazonConnection,
+  getAmazonSetup,
   createAmazonPrivateConnection,
   connectOyklaneChannel,
   createShopifyConnection,
@@ -803,6 +804,15 @@ function AmazonConnectForm({ compact = false }) {
   const [connectError, setConnectError] = useState("");
   const [isConnecting, setIsConnecting] = useState(false);
   const [showAdvanced, setShowAdvanced] = useState(false);
+  const [setup, setSetup] = useState(null);
+
+  useEffect(() => {
+    let active = true;
+    getAmazonSetup()
+      .then((result) => active && setSetup(result))
+      .catch(() => active && setSetup({ configured: false }));
+    return () => { active = false; };
+  }, []);
 
   function setField(field, value) {
     setForm((current) => ({ ...current, [field]: value }));
@@ -813,7 +823,8 @@ function AmazonConnectForm({ compact = false }) {
     setConnectError("");
     setIsConnecting(true);
     try {
-      await saveAmazonSetup(form);
+      // Left blank, the app already set up for this account is used.
+      if (form.applicationId.trim() || form.clientId.trim() || form.clientSecret.trim()) await saveAmazonSetup(form);
       if (form.refreshToken.trim()) {
         await createAmazonPrivateConnection({ refreshToken: form.refreshToken, sellerId: form.sellerId });
         window.location.href = "/panel?view=Channels&provider=amazon&status=connected";
@@ -831,32 +842,43 @@ function AmazonConnectForm({ compact = false }) {
 
   return (
     <form onSubmit={handleConnect} className="space-y-2.5">
-      <div className="grid gap-2">
-        <input className={inputClass} placeholder="Refresh token (private app)" value={form.refreshToken} onChange={(e) => setField("refreshToken", e.target.value)} />
-        <input className={inputClass} placeholder="Seller ID (optional)" value={form.sellerId} onChange={(e) => setField("sellerId", e.target.value)} />
-      </div>
-      <button type="button" onClick={() => setShowAdvanced((v) => !v)} className="flex items-center gap-1 text-[11px] font-semibold text-amber-700 hover:underline">
-        {showAdvanced ? "Hide" : "Show"} OAuth / advanced fields
-        <ChevronDown size={12} className={cn("transition-transform", showAdvanced && "rotate-180")} />
-      </button>
-      {showAdvanced && (
+      <p className="text-[11px] text-slate-500">
+        {setup?.configured
+          ? "You'll sign in on Amazon and allow access. Orders and products then sync into the panel."
+          : "Add your Amazon app details below, then connect."}
+      </p>
+      {setup?.configured ? (
+        <button type="button" onClick={() => setShowAdvanced((v) => !v)} className="flex items-center gap-1 text-[11px] font-semibold text-amber-700 hover:underline">
+          {showAdvanced ? "Hide" : "Use"} refresh token or another app
+          <ChevronDown size={12} className={cn("transition-transform", showAdvanced && "rotate-180")} />
+        </button>
+      ) : null}
+      {setup && (showAdvanced || !setup.configured) && (
         <div className="grid gap-2">
-          <input className={inputClass} placeholder="Application ID: amzn1.sellerapps.app.xxxx" value={form.applicationId} onChange={(e) => setField("applicationId", e.target.value)} />
+          <input className={inputClass} placeholder="App ID: amzn1.sp.solution.xxxx" value={form.applicationId} onChange={(e) => setField("applicationId", e.target.value)} />
           <input className={inputClass} placeholder="LWA client ID" value={form.clientId} onChange={(e) => setField("clientId", e.target.value)} />
           <input className={inputClass} type="password" placeholder="LWA client secret" value={form.clientSecret} onChange={(e) => setField("clientSecret", e.target.value)} />
+          <input className={inputClass} type="password" autoComplete="off" placeholder="Refresh token (only if you authorised the app yourself)" value={form.refreshToken} onChange={(e) => setField("refreshToken", e.target.value)} />
+          <input className={inputClass} placeholder="Seller ID (needed with a refresh token)" value={form.sellerId} onChange={(e) => setField("sellerId", e.target.value)} />
           <input className={inputClass} placeholder="Seller Central URL" value={form.sellerCentralUrl} onChange={(e) => setField("sellerCentralUrl", e.target.value)} />
           <input className={inputClass} placeholder="Marketplace ID" value={form.marketplaceId} onChange={(e) => setField("marketplaceId", e.target.value)} />
           <input className={inputClass} placeholder="SP-API endpoint" value={form.spApiEndpoint} onChange={(e) => setField("spApiEndpoint", e.target.value)} />
           <input className={inputClass} placeholder="Sync days" value={form.syncDays} onChange={(e) => setField("syncDays", e.target.value)} />
           <label className="flex items-center gap-2 text-xs font-semibold text-slate-700">
             <input type="checkbox" checked={form.draftMode} onChange={(e) => setField("draftMode", e.target.checked)} className="h-3.5 w-3.5 rounded border-slate-300" />
-            Draft app authorization
+            App is still a draft on Amazon
           </label>
+          {setup.callbackUrl ? (
+            <label className="grid gap-1 text-[11px] text-slate-500">
+              Add this as an OAuth Redirect URI in your Amazon app:
+              <input readOnly className={inputClass} value={setup.callbackUrl} onFocus={(e) => e.target.select()} />
+            </label>
+          ) : null}
         </div>
       )}
-      <Button type="submit" className="w-full h-10 font-semibold" disabled={isConnecting}>
+      <Button type="submit" className="w-full h-10 font-semibold" disabled={isConnecting || !setup}>
         <PlugZap size={16} />
-        {isConnecting ? "Connecting…" : form.refreshToken.trim() ? "Connect Private App" : "Connect via OAuth"}
+        {isConnecting ? "Connecting…" : form.refreshToken.trim() ? "Connect with refresh token" : "Connect Amazon"}
       </Button>
       {connectError ? (
         <p className="flex items-center gap-1.5 rounded-md bg-rose-50 px-2.5 py-2 text-xs font-medium text-rose-700">

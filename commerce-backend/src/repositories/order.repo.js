@@ -253,100 +253,113 @@ function normalizeCustomer({ companyId, channelId, provider, shop, customer }) {
   };
 }
 
-// Amazon normalizers
+// Amazon normalizers — orders in the SP-API Orders v2026-01-01 shape.
+const AMAZON_FULFILLMENT = { SHIPPED: "fulfilled", PARTIALLY_SHIPPED: "partial", CANCELLED: "cancelled" };
+
 function normalizeAmazonOrder({ companyId, channelId, shop, order }) {
-  const buyer           = order.BuyerInfo || {};
-  const shippingAddress = order.ShippingAddress || {};
-  const orderTotal      = order.OrderTotal || {};
-  const purchaseDate    = toDate(order.PurchaseDate);
-  const isCanceled      = order.OrderStatus === "Canceled";
-  const isFulfilled     = ["Shipped", "PartiallyShipped"].includes(order.OrderStatus);
+  const status      = order.fulfillment?.fulfillmentStatus || "";
+  const byAmazon    = order.fulfillment?.fulfilledBy === "AMAZON";
+  const buyer       = order.buyer || {};
+  const address     = order.recipient?.deliveryAddress;
+  const total       = order.proceeds?.grandTotal;
+  const purchasedAt = toDate(order.createdTime);
+  const isCancelled = status === "CANCELLED";
+  // Buyer details stay out of raw: they're kept only in the fields that use them.
+  const { buyer: _buyer, recipient: _recipient, ...raw } = order;
 
   return {
     companyId, channelId, provider: "amazon", shop,
-    externalId:         String(order.AmazonOrderId),
-    name:               order.AmazonOrderId,
-    email:              buyer.BuyerEmail,
-    phone:              shippingAddress.Phone,
-    customerExternalId: buyer.BuyerEmail || buyer.BuyerName || order.AmazonOrderId,
-    customerName:       buyer.BuyerName || buyer.BuyerEmail || "Amazon customer",
-    financialStatus:    isCanceled ? "voided" : order.OrderStatus === "Pending" ? "pending" : "paid",
-    fulfillmentStatus:  isCanceled ? "cancelled" : isFulfilled ? "fulfilled" : "unfulfilled",
-    tags:               [order.SalesChannel, order.FulfillmentChannel, order.OrderType].filter(Boolean),
-    currency:           orderTotal.CurrencyCode || order.BuyerTaxInfo?.CurrencyCode,
-    totalPrice:         toNumber(orderTotal.Amount),
-    subtotalPrice:      toNumber(orderTotal.Amount),
-    totalTax:           0,
+    externalId:         String(order.orderId),
+    name:               order.orderId,
+    email:              buyer.buyerEmail,
+    phone:              address?.phone,
+    customerExternalId: buyer.buyerEmail || buyer.buyerName,
+    customerName:       buyer.buyerName || address?.name,
+    financialStatus:    isCancelled ? "voided" : status.startsWith("PENDING") ? "pending" : "paid",
+    fulfillmentStatus:  AMAZON_FULFILLMENT[status] || "unfulfilled",
+    tags:               ["Amazon", byAmazon ? "FBA" : "Seller fulfilled"],
+    // Amazon leaves the total out of pending and cancelled orders.
+    ...(total ? { currency: total.currencyCode, totalPrice: toNumber(total.amount), subtotalPrice: toNumber(total.amount) } : {}),
+    // Amazon collects cash on delivery itself, so it is never COD to chase here.
     isCOD:              false,
     codAmount:          0,
-    paymentGatewayNames: [order.PaymentMethod].filter(Boolean),
-    lineItems:          [],
-    shippingAddress: {
-      name:        shippingAddress.Name,
-      address1:    shippingAddress.AddressLine1,
-      city:        shippingAddress.City,
-      province:    shippingAddress.StateOrRegion,
-      country:     shippingAddress.CountryCode,
-      countryCode: shippingAddress.CountryCode,
-      zip:         shippingAddress.PostalCode,
-    },
-    omsStatus:        "pending",
-    shopifyCreatedAt: purchaseDate,
-    processedAt:      purchaseDate,
-    cancelledAt:      isCanceled ? toDate(order.LastUpdateDate) || purchaseDate : undefined,
-    raw:              order,
+    paymentGatewayNames: [...new Set((order.payment?.paymentExecutions || []).map((entry) => entry.paymentMethod).filter(Boolean))],
+    lineItems: (order.orderItems || []).map((item) => ({
+      externalId:        item.orderItemId,
+      productExternalId: item.product?.sellerSku || item.product?.asin,
+      variantExternalId: item.product?.sellerSku || item.product?.asin,
+      title:             item.product?.title,
+      sku:               item.product?.sellerSku,
+      quantity:          toNumber(item.quantityOrdered),
+      price:             toNumber(item.product?.price?.unitPrice?.amount),
+      requiresShipping:  !byAmazon,
+    })),
+    ...(address ? {
+      shippingAddress: {
+        name:         address.name,
+        address1:     address.addressLine1,
+        address2:     [address.addressLine2, address.addressLine3].filter(Boolean).join(", ") || undefined,
+        city:         address.city,
+        province:     address.stateOrRegion,
+        country:      address.countryCode,
+        countryCode:  address.countryCode,
+        zip:          address.postalCode,
+        phone:        address.phone,
+      },
+    } : {}),
+    // Orders Amazon ships itself never wait in our own to-ship list.
+    omsStatus:        isCancelled ? "cancelled" : status === "SHIPPED" ? "shipped" : byAmazon ? "processing" : "pending",
+    shopifyCreatedAt: purchasedAt,
+    processedAt:      purchasedAt,
+    ...(isCancelled ? { cancelledAt: toDate(order.lastUpdatedTime) || purchasedAt } : {}),
+    raw,
   };
 }
 
+// Only buyers Amazon actually identifies become customers. Without the
+// buyer-data role every order would otherwise add a nameless one.
 function normalizeAmazonCustomer({ companyId, channelId, shop, order }) {
-  const buyer           = order.BuyerInfo || {};
-  const shippingAddress = order.ShippingAddress || {};
-  const externalId      = buyer.BuyerEmail || buyer.BuyerName || order.AmazonOrderId;
+  const buyer      = order.buyer || {};
+  const address    = order.recipient?.deliveryAddress || {};
+  const externalId = buyer.buyerEmail || buyer.buyerName;
+  if (!externalId) return null;
   return {
     companyId, channelId, provider: "amazon", shop,
     externalId: String(externalId),
-    email:      buyer.BuyerEmail,
-    phone:      shippingAddress.Phone,
-    name:       buyer.BuyerName || buyer.BuyerEmail || "Amazon customer",
-    state:      order.OrderStatus,
-    tags:       [order.SalesChannel, order.FulfillmentChannel].filter(Boolean),
-    ordersCount: 1,
-    totalSpent:  toNumber(order.OrderTotal?.Amount),
-    currency:    order.OrderTotal?.CurrencyCode,
+    email:      buyer.buyerEmail,
+    phone:      address.phone,
+    name:       buyer.buyerName || address.name || "Amazon customer",
+    tags:       ["Amazon"],
     defaultAddress: {
-      address1: shippingAddress.AddressLine1,
-      address2: shippingAddress.AddressLine2,
-      city:     shippingAddress.City,
-      province: shippingAddress.StateOrRegion,
-      country:  shippingAddress.CountryCode,
-      zip:      shippingAddress.PostalCode,
+      address1: address.addressLine1,
+      address2: address.addressLine2,
+      city:     address.city,
+      province: address.stateOrRegion,
+      country:  address.countryCode,
+      zip:      address.postalCode,
     },
-    shopifyCreatedAt: toDate(order.PurchaseDate),
-    shopifyUpdatedAt: toDate(order.LastUpdateDate),
-    raw: order,
+    shopifyCreatedAt: toDate(order.createdTime),
+    shopifyUpdatedAt: toDate(order.lastUpdatedTime),
   };
 }
 
 function normalizeAmazonProduct({ companyId, channelId, shop, listing }) {
-  const summary = listing.summaries?.[0] || {};
-  const offer   = listing.offers?.[0] || {};
-  const availability = listing.fulfillmentAvailability?.[0] || {};
-  const price = offer.price?.amount ?? offer.listingPrice?.amount;
-  const sku = listing.sku || summary.sellerSku;
-  const title = summary.itemName || sku || "Amazon listing";
-  const imageUrl = summary.mainImage?.link || summary.mainImage?.url;
+  const summary  = listing.summaries?.[0] || {};
+  const price    = listing.offers?.[0]?.price?.amount;
+  const quantity = toNumber(listing.fbaQuantity ?? listing.fulfillmentAvailability?.[0]?.quantity);
+  const sku      = listing.sku;
+  const title    = summary.itemName || sku;
   return {
     companyId, channelId, provider: "amazon", shop,
-    externalId:  String(sku || summary.asin || listing.asin),
+    externalId:  String(sku || ""),
     title,
-    handle:      summary.asin || listing.asin,
-    status:      Array.isArray(summary.status) ? summary.status.join(", ") : summary.status,
-    vendor:      summary.brandName,
-    productType: summary.productType || listing.productType,
-    tags:        [summary.asin || listing.asin, summary.fulfillmentChannelCode].filter(Boolean),
-    imageUrl,
-    totalInventory: toNumber(availability.quantity),
-    variants: [{ externalId: String(sku || summary.asin || listing.asin), title, sku: sku || "", price: toNumber(price), inventoryQuantity: toNumber(availability.quantity) }],
+    handle:      summary.asin,
+    status:      (summary.status || []).includes("BUYABLE") ? "active" : "draft",
+    productType: summary.productType,
+    tags:        [summary.asin, listing.fbaQuantity === undefined ? "" : "FBA"].filter(Boolean),
+    imageUrl:    summary.mainImage?.link,
+    totalInventory: quantity,
+    variants: [{ externalId: String(sku || ""), title, sku, price: toNumber(price), inventoryQuantity: quantity }],
     shopifyCreatedAt: toDate(summary.createdDate),
     shopifyUpdatedAt: toDate(summary.lastUpdatedDate) || new Date(),
     publishedAt:      toDate(summary.createdDate),
@@ -913,24 +926,69 @@ export async function updateOrderOmsStatus({ companyId, shopifyOrderId, update }
 
 // ─── Amazon Sync ─────────────────────────────────────────────────────────────
 
+const definedOnly = (record) => Object.fromEntries(Object.entries(record).filter(([, value]) => value !== undefined));
+
+// Amazon drops buyer details from older orders and totals from cancelled ones,
+// so only what it sent is written: a later sync never blanks what we have.
+async function upsertAmazonOrders(records) {
+  if (!records.length) return;
+  await SyncedOrder.bulkWrite(
+    records.map((record) => {
+      const { omsStatus, shippingAddress, customerName, ...fields } = record;
+      const $set = definedOnly(fields);
+      for (const [key, value] of Object.entries(definedOnly(shippingAddress || {}))) $set[`shippingAddress.${key}`] = value;
+      if (customerName) $set.customerName = customerName;
+      return {
+        updateOne: {
+          filter: recordFilter(record),
+          update: { $set, $setOnInsert: { omsStatus, ...(customerName ? {} : { customerName: "Amazon customer" }) } },
+          upsert: true,
+        },
+      };
+    }),
+    { ordered: false },
+  );
+
+  // Shipped or cancelled on Amazon after it first came in: move it along here
+  // too, without touching orders already further ahead in our own flow.
+  for (const stage of ["shipped", "cancelled"]) {
+    const ids = records.filter((record) => record.omsStatus === stage).map((record) => record.externalId);
+    if (!ids.length) continue;
+    await SyncedOrder.updateMany(
+      { companyId: records[0].companyId, channelId: records[0].channelId, externalId: { $in: ids }, omsStatus: { $in: ["pending", "awaiting_shipment", "processing"] } },
+      { $set: { omsStatus: stage } },
+    );
+  }
+}
+
+// Amazon order numbers this company already has from an import (saved as
+// "#123-…" with no channel). Those records stay as they are.
+async function importedAmazonOrderIds({ companyId, shop, orderIds }) {
+  if (!orderIds.length) return new Set();
+  const rows = await SyncedOrder.find({
+    companyId,
+    provider: "amazon",
+    shop: { $ne: shop },
+    name: { $in: orderIds.flatMap((orderId) => [orderId, `#${orderId}`]) },
+  }).select("name").lean();
+  return new Set(rows.map((row) => String(row.name).replace(/^#/, "")));
+}
+
 export async function saveSyncedAmazonData({ companyId, channelId, shop, orders = [], products = [] }) {
-  const normOrders   = orders.map((o) => normalizeAmazonOrder({ companyId, channelId, shop, order: o }));
-  const customerMap  = new Map();
-  orders.forEach((o) => {
-    const c = normalizeAmazonCustomer({ companyId, channelId, shop, order: o });
-    if (c.externalId) {
-      const ex = customerMap.get(c.externalId);
-      customerMap.set(c.externalId, { ...c, ordersCount: toNumber(ex?.ordersCount) + 1, totalSpent: toNumber(ex?.totalSpent) + toNumber(c.totalSpent) });
-    }
-  });
-  const normCusts  = [...customerMap.values()];
-  const normProds  = products.map((p) => normalizeAmazonProduct({ companyId, channelId, shop, listing: p })).filter((p) => p.externalId && p.title);
+  const normProds = products.map((p) => normalizeAmazonProduct({ companyId, channelId, shop, listing: p })).filter((p) => p.externalId && p.title);
+  const imported  = isMongoConnected()
+    ? await importedAmazonOrderIds({ companyId, shop, orderIds: orders.map((o) => String(o.orderId)) })
+    : new Set();
+  const fresh      = orders.filter((o) => !imported.has(String(o.orderId)));
+  const normOrders = fresh.map((o) => normalizeAmazonOrder({ companyId, channelId, shop, order: o }));
+  const customers  = new Map(fresh.map((o) => normalizeAmazonCustomer({ companyId, channelId, shop, order: o })).filter(Boolean).map((c) => [c.externalId, definedOnly(c)]));
+  const normCusts  = [...customers.values()];
 
   if (isMongoConnected()) {
     await Promise.all([
-      bulkUpsert(SyncedOrder, normOrders, orderFilter, { preserveOnUpdate: ["omsStatus"] }),
-      bulkUpsert(SyncedProduct, normProds, productFilter),
-      bulkUpsert(SyncedCustomer, normCusts, customerFilter),
+      upsertAmazonOrders(normOrders),
+      bulkUpsert(SyncedProduct, normProds.map(definedOnly), productFilter),
+      customerBulkUpsert(normCusts, customerFilter),
     ]);
   } else {
     for (const o of normOrders) memory.orders.set(`${companyId}:${channelId}:${o.externalId}`, clone(o));
@@ -939,6 +997,31 @@ export async function saveSyncedAmazonData({ companyId, channelId, shop, orders 
   }
 
   return { orders: normOrders, products: normProds, customers: normCusts };
+}
+
+// Syncs only fetch what changed, so totals come from everything saved so far.
+export async function getAmazonChannelMetrics({ companyId, channelId }) {
+  const mine = (record) => String(record.companyId) === String(companyId) && String(record.channelId) === String(channelId);
+  const [orders, productCount, customerCount] = isMongoConnected()
+    ? await Promise.all([
+        SyncedOrder.find({ companyId, channelId }).select("name totalPrice currency cancelledAt shopifyCreatedAt").sort({ shopifyCreatedAt: -1 }).lean(),
+        SyncedProduct.countDocuments({ companyId, channelId }),
+        SyncedCustomer.countDocuments({ companyId, channelId }),
+      ])
+    : [
+        [...memory.orders.values()].filter(mine).sort((a, b) => new Date(b.shopifyCreatedAt) - new Date(a.shopifyCreatedAt)),
+        [...memory.products.values()].filter(mine).length,
+        [...memory.customers.values()].filter(mine).length,
+      ];
+  return {
+    orderCount: orders.length,
+    productCount,
+    customerCount,
+    salesTotal:    orders.reduce((sum, order) => sum + (order.cancelledAt ? 0 : toNumber(order.totalPrice)), 0),
+    currency:      orders.find((order) => order.currency)?.currency || "",
+    lastOrderName: orders[0]?.name || "",
+    lastOrderAt:   orders[0]?.shopifyCreatedAt,
+  };
 }
 
 // ─── Queries ─────────────────────────────────────────────────────────────────

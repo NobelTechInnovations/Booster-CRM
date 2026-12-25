@@ -157,6 +157,10 @@ export async function updateAmazonConfig({ companyId, payload }) {
     draftMode:        payload.draftMode !== false,
   };
 
+  // The seller's access token is sent to these hosts, so only Amazon's own are accepted.
+  if (!/^https:\/\/sellingpartnerapi-(na|eu|fe)\.amazon\.com$/.test(amazon.spApiEndpoint) || !/^https:\/\/sellercentral(-europe|-japan)?\.amazon\.[a-z]{2,3}(\.[a-z]{2})?$/.test(amazon.sellerCentralUrl)) {
+    return { error: "Seller Central URL or SP-API endpoint is not an Amazon address" };
+  }
   if (!amazon.applicationId || !amazon.clientId || !amazon.clientSecret) {
     return { error: "Amazon application ID, LWA client ID, and LWA client secret are required" };
   }
