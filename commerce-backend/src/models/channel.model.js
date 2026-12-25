@@ -132,6 +132,8 @@ const channelSchema = new mongoose.Schema(
       warehouses:  { type: String, enum: ["idle", "queued", "running", "failed"], default: "idle" },
       lastSyncAt:  Date,
       lastError:   String,
+      // What the last sync brought in, in plain words
+      note:        String,
       // Amazon: next sync asks for orders changed after this moment
       ordersCursor: Date,
     },

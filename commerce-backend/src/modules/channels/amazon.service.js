@@ -15,6 +15,9 @@ const INDIA = {
 };
 // searchOrders allows a burst of 20 calls and then about one every 3 minutes.
 const MAX_ORDER_PAGES = 15;
+// How far back a new channel looks for orders (Amazon keeps two years).
+const FIRST_SYNC_DAYS = 180;
+const DAY_MS = 24 * 60 * 60 * 1000;
 // searchListingsItems stops at 1,000 listings (20 per page).
 const MAX_LISTING_PAGES = 50;
 
@@ -40,6 +43,8 @@ async function getAmazonConfig(companyId) {
     sellerCentralUrl: app.sellerCentralUrl || INDIA.sellerCentralUrl,
     spApiEndpoint: app.spApiEndpoint || INDIA.spApiEndpoint,
     syncDays: app.syncDays || 30,
+    // A brand using its own app chooses its sync days; keep to that.
+    historyDays: saved?.clientId ? app.syncDays || 30 : FIRST_SYNC_DAYS,
   };
 }
 
@@ -270,13 +275,13 @@ async function spApiFetch({ config, accessToken, path, params = {} }, attempt = 
 
 // Orders API v2026-01-01 (v0 is switched off on 27 March 2027). Items come
 // with each order, so there is no extra call per order.
-async function fetchAmazonOrders({ config, accessToken, since }) {
+async function fetchAmazonOrders({ config, accessToken, since, until, maxPages = MAX_ORDER_PAGES }) {
   const baseData = "PROCEEDS,FULFILLMENT,PAYMENT";
   let includedData = `BUYER,RECIPIENT,${baseData}`;
   const orders = [];
   let paginationToken = "";
 
-  for (let page = 0; page < MAX_ORDER_PAGES; page += 1) {
+  for (let page = 0; page < maxPages; page += 1) {
     const request = () =>
       spApiFetch({
         config,
@@ -285,6 +290,7 @@ async function fetchAmazonOrders({ config, accessToken, since }) {
         params: {
           marketplaceIds: config.marketplaceId,
           lastUpdatedAfter: since.toISOString(),
+          lastUpdatedBefore: until?.toISOString(),
           maxResultsPerPage: 100,
           includedData,
           paginationToken,
@@ -303,10 +309,34 @@ async function fetchAmazonOrders({ config, accessToken, since }) {
 
     orders.push(...(body.orders || []));
     paginationToken = body.pagination?.nextToken || "";
-    if (!paginationToken) return { orders, complete: true };
+    if (!paginationToken) return { orders, complete: true, pages: page + 1 };
   }
 
-  return { orders, complete: false };
+  return { orders, complete: false, pages: maxPages };
+}
+
+// A channel with no orders yet also gets its older ones, after the recent
+// ones so a busy store never misses new orders.
+async function fetchOlderAmazonOrders({ config, accessToken, recent, since, historyDays }) {
+  const oldest = new Date(Date.now() - historyDays * DAY_MS);
+  const maxPages = MAX_ORDER_PAGES - recent.pages;
+  if (!recent.complete || oldest >= since) return recent;
+  if (maxPages < 1) return { ...recent, olderComplete: false };
+
+  let older;
+  try {
+    older = await fetchAmazonOrders({ config, accessToken, since: oldest, until: since, maxPages });
+  } catch {
+    // Keep the recent orders even when the older ones can't be read.
+    return { ...recent, olderComplete: false };
+  }
+  // An order updated between the two calls can show up in both.
+  const seen = new Set(recent.orders.map((order) => order.orderId));
+  return {
+    ...recent,
+    orders: [...recent.orders, ...older.orders.filter((order) => !seen.has(order.orderId))],
+    olderComplete: older.complete,
+  };
 }
 
 async function fetchAmazonProducts({ config, accessToken, sellerId }) {
@@ -399,6 +429,21 @@ export async function completeAmazonConnection(query) {
   });
 }
 
+function describeOrderSync({ result, saved, isNew, historyDays }) {
+  const received = result.orders.length;
+  const period = isNew ? `in the last ${historyDays} days` : "since the last sync";
+  if (!received) {
+    if (result.olderComplete === false) return "No recent Amazon orders. Older ones could not be read, so sync again later.";
+    return `Amazon has no orders ${isNew ? period : "changed since the last sync"}.`;
+  }
+  const already = received - saved;
+  return [
+    `Amazon sent ${received} order${received === 1 ? "" : "s"} ${period}.`,
+    already ? `${already} ${already === 1 ? "was" : "were"} already imported.` : "",
+    result.olderComplete === false ? "Some older orders were not loaded." : "",
+  ].filter(Boolean).join(" ");
+}
+
 export async function syncAmazonData({ channelId, companyId }) {
   const channel = await getChannelForSync({ channelId, companyId });
 
@@ -421,11 +466,14 @@ export async function syncAmazonData({ channelId, companyId }) {
     throw new HttpError(400, "Amazon channel is missing refresh token. Reconnect Amazon seller login.");
   }
 
-  // First sync looks back syncDays; later ones only ask for what changed since.
+  // Until the first order is saved, look back over the history as well; after
+  // that only ask for what changed since the last sync.
   const startedAt = Date.now();
   const ordersCursor = channel.sync?.ordersCursor ? new Date(channel.sync.ordersCursor) : undefined;
   const syncDays = Math.max(1, Math.min(90, Number(config.syncDays)));
-  const since = ordersCursor || new Date(startedAt - syncDays * 24 * 60 * 60 * 1000);
+  const isNew = !channel.metrics?.orderCount;
+  const recentSince = new Date(startedAt - syncDays * DAY_MS);
+  const since = isNew ? recentSince : ordersCursor || recentSince;
 
   await updateChannelSyncState({
     channelId,
@@ -446,13 +494,15 @@ export async function syncAmazonData({ channelId, companyId }) {
     const accessToken = await refreshAmazonAccessToken({ refreshToken, config });
     const sellerId = channel.external?.sellingPartnerId;
     const [ordersResult, productsResult] = await Promise.allSettled([
-      fetchAmazonOrders({ config, accessToken, since }),
+      fetchAmazonOrders({ config, accessToken, since }).then((recent) =>
+        isNew ? fetchOlderAmazonOrders({ config, accessToken, recent, since, historyDays: config.historyDays }) : recent,
+      ),
       fetchAmazonProducts({ config, accessToken, sellerId }),
     ]);
 
     const ordersOk = ordersResult.status === "fulfilled";
     const productsOk = productsResult.status === "fulfilled";
-    await saveSyncedAmazonData({
+    const saved = await saveSyncedAmazonData({
       companyId,
       channelId,
       shop: channel.shop,
@@ -477,6 +527,7 @@ export async function syncAmazonData({ channelId, companyId }) {
         inventory: productsOk ? "idle" : "failed",
         lastSyncAt: new Date(),
         lastError: errors.join("; "),
+        note: ordersOk ? describeOrderSync({ result: ordersResult.value, saved: saved.orders.length, isNew, historyDays: Math.max(syncDays, config.historyDays) }) : "",
         // Overlap a little: Amazon lists changes with a short delay.
         ordersCursor: complete ? new Date(startedAt - 10 * 60 * 1000) : ordersCursor,
       },

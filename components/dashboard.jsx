@@ -161,6 +161,12 @@ function formatChannelSync(sync) {
   }).format(new Date(sync.lastSyncAt));
 }
 
+function ChannelSyncNote({ sync, className }) {
+  const text = sync?.lastError || sync?.note;
+  if (!text) return null;
+  return <p className={cn("text-[11px]", sync.lastError ? "text-rose-600" : "text-slate-500", className)}>{text}</p>;
+}
+
 function Sidebar({ open, setOpen, activeView, setActiveView }) {
   return (
     <>
@@ -668,6 +674,11 @@ function ChannelsPanel({
                 </div>
               )}
 
+              {channel.metrics?.productCount ? (
+                <p className="mt-2 text-[11px] text-slate-500">{channel.metrics.productCount.toLocaleString("en-IN")} products synced</p>
+              ) : null}
+              <ChannelSyncNote sync={channel.sync} className="mt-1" />
+
               {/* Sync health bar */}
               <div className="mt-3">
                 <div className="flex items-center justify-between mb-1">
@@ -1068,7 +1079,9 @@ function ChannelCard({ channel, connectedChannel, onSyncChannel, onDisconnectCha
           <div className="col-span-2 flex items-center gap-1.5 border-t border-slate-200 pt-2 text-[11px] text-slate-500">
             <RefreshCw size={11} />
             Last sync: {formatChannelSync(connectedChannel.sync)}
+            {connectedChannel.metrics?.productCount ? ` · ${connectedChannel.metrics.productCount.toLocaleString("en-IN")} products` : ""}
           </div>
+          <ChannelSyncNote sync={connectedChannel.sync} className="col-span-2" />
         </div>
       )}
 
