@@ -421,6 +421,40 @@ function TimelineStep({ label, sublabel, date, done, tone = "slate" }) {
 
 // ─── Order Detail Modal ───────────────────────────────────────────────────────
 
+const ORDERS_PER_STEP = 200;
+
+// What Amazon charged for this order and what it pays out.
+function ChannelCosts({ order }) {
+  const finance = order.channelFinance;
+  if (!finance) return null;
+  const rows = [
+    ["Shipping charged by Amazon", finance.shipping],
+    ["Amazon fees", finance.fees],
+    ["Refunded to customer", finance.refunded],
+    ["TCS / TDS withheld", finance.withheld],
+  ].filter(([, amount]) => Number(amount));
+
+  return (
+    <section className="rounded-xl border border-[var(--line)] p-4">
+      <h3 className="mb-3 text-sm text-slate-800">Amazon costs</h3>
+      <div className="space-y-1.5 text-sm text-slate-600">
+        {rows.map(([label, amount]) => (
+          <div key={label} className="flex justify-between">
+            <span>{label}</span>
+            <span>{amount < 0 ? "+" : "−"}{formatMoney(Math.abs(amount))}</span>
+          </div>
+        ))}
+        <div className="flex justify-between border-t border-slate-100 pt-1.5 text-slate-900">
+          <span>Amazon pays you</span>
+          <span>{formatMoney(finance.payout)}</span>
+        </div>
+      </div>
+      {Number(finance.feeTax) > 0 && <p className="mt-2 text-xs text-slate-500">Includes {formatMoney(finance.feeTax)} GST on Amazon's charges.</p>}
+      {finance.held && <p className="mt-1 text-xs text-slate-500">Amazon is still holding part of this payment.</p>}
+    </section>
+  );
+}
+
 function OrderDetailModal({ order, siblingOrders, onClose, onOpenOrder, onGenerateInvoice, onOrderUpdated, onFinalizeDraft, onDiscardDraft, draftActionId }) {
   const [editingAdjustments, setEditingAdjustments] = useState(false);
   const [discountInput, setDiscountInput] = useState("");
@@ -918,7 +952,7 @@ function OrderDetailModal({ order, siblingOrders, onClose, onOpenOrder, onGenera
 
               {/* Totals */}
               <div className="mt-4 border-t border-slate-100 pt-3 space-y-1.5 text-sm">
-                {order.subtotalPrice && (
+                {Number(order.subtotalPrice || 0) > 0 && (
                   <div className="flex justify-between text-slate-600">
                     <span>Subtotal</span>
                     <span>{formatMoney(order.subtotalPrice)}</span>
@@ -938,7 +972,7 @@ function OrderDetailModal({ order, siblingOrders, onClose, onOpenOrder, onGenera
                 )}
                 {order.totalTax > 0 && (
                   <div className="flex justify-between text-slate-600">
-                    <span>Tax</span>
+                    <span>{order.provider === "amazon" ? "Tax (included)" : "Tax"}</span>
                     <span>{formatMoney(order.totalTax)}</span>
                   </div>
                 )}
@@ -948,6 +982,8 @@ function OrderDetailModal({ order, siblingOrders, onClose, onOpenOrder, onGenera
                 </div>
               </div>
             </section>
+
+            <ChannelCosts order={order} />
 
             {/* Tags & Notes */}
             {(order.tags?.length > 0 || order.note) && (
@@ -1115,6 +1151,7 @@ export function OrdersView() {
   const [filterStatus, setFilterStatus] = useState("all");
   const [filterPayment, setFilterPayment] = useState("all");
   const [filterChannel, setFilterChannel] = useState("all");
+  const [visibleCount, setVisibleCount] = useState(ORDERS_PER_STEP);
   const [selectedOrder, setSelectedOrder] = useState(null);
   const [invoiceOrder, setInvoiceOrder] = useState(null);
   const [company, setCompany] = useState(null);
@@ -1477,7 +1514,7 @@ export function OrdersView() {
                 </tr>
               </thead>
               <tbody>
-                {filtered.map((order) => {
+                {filtered.slice(0, visibleCount).map((order) => {
                   const siblings = getSiblingOrders(order);
                   const isRepeat = siblings.length > 0;
                   const lineItems = order.lineItems || order.line_items || [];
@@ -1672,9 +1709,12 @@ export function OrdersView() {
         </CardContent>
       </Card>
 
-      <p className="mt-3 text-xs text-slate-400 text-right">
-        Showing {filtered.length} of {orders.length} orders
-      </p>
+      <div className="mt-3 flex items-center justify-end gap-3 text-xs text-slate-500">
+        <span>Showing {Math.min(visibleCount, filtered.length)} of {filtered.length} orders{filtered.length !== orders.length ? ` (${orders.length} in total)` : ""}</span>
+        {filtered.length > visibleCount && (
+          <Button variant="secondary" className="h-8 px-3 text-xs" onClick={() => setVisibleCount((count) => count + ORDERS_PER_STEP)}>Show more</Button>
+        )}
+      </div>
 
       {/* Detail modal */}
       {selectedOrder && (

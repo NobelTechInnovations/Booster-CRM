@@ -144,16 +144,18 @@ channelRoutes.get(
   "/records/:resource",
   requireAuth,
   asyncHandler(async (req, res) => {
-    const records = await listCommerceRecords({
+    const result = await listCommerceRecords({
       companyId: req.auth.companyId,
       resource: req.params.resource,
+      page: Math.max(1, Math.floor(Number(req.query.page)) || 1),
+      limit: Math.min(500, Math.max(1, Math.floor(Number(req.query.limit)) || 200)),
     });
 
-    if (!records) {
+    if (!result) {
       throw new HttpError(400, "Unsupported synced record type");
     }
 
-    res.json({ records, store: getStoreMode() });
+    res.json({ ...result, store: getStoreMode() });
   }),
 );
 

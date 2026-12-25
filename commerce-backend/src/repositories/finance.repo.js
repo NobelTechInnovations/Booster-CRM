@@ -5,7 +5,7 @@ import { Purchase } from "../models/purchase.model.js";
 import { Expense } from "../models/expense.model.js";
 import { SyncedCustomer } from "../models/synced-customer.model.js";
 import { memory, id, clone, now, toNumber } from "./memory-store.js";
-import { getSalesTotal, getShippingCostTotal, getRefundedRevenueTotal, getMfgCostTotal, getSalesAnalytics, getPendingCodSummary, bucketKey, bucketLabel } from "./order.repo.js";
+import { getSalesTotal, getShippingCostTotal, getChannelFeesTotal, getRefundedRevenueTotal, getMfgCostTotal, getSalesAnalytics, getPendingCodSummary, bucketKey, bucketLabel } from "./order.repo.js";
 import { getAdSpendTotal, AD_GST_RATE, listAdInsights } from "./ad-insight.repo.js";
 
 // companyId is stored as Schema.Types.Mixed across these models, so the same id
@@ -416,7 +416,7 @@ export async function getFinanceTrend({ companyId, from, to, groupBy = "day" }) 
 // ─── Finance Summary ─────────────────────────────────────────────────────────
 
 export async function getFinanceSummary({ companyId, from, to }) {
-  const [sales, purchases, expenses, adSpend, shippingCost, refundedRevenue, mfgCost, pendingCod] = await Promise.all([
+  const [sales, purchases, expenses, adSpend, shippingCost, refundedRevenue, mfgCost, pendingCod, channelFees] = await Promise.all([
     getSalesTotal({ companyId, from, to }),
     listPurchases({ companyId, from, to }),
     listExpenses({ companyId, from, to }),
@@ -431,6 +431,7 @@ export async function getFinanceSummary({ companyId, from, to }) {
     // 40 days ago that's still sitting undelivered today) — both now read
     // off the exact same all-time snapshot.
     getPendingCodSummary(companyId),
+    getChannelFeesTotal({ companyId, from, to }),
   ]);
   const { pendingCodAmount, pendingCodOrders } = pendingCod;
 
@@ -483,7 +484,7 @@ export async function getFinanceSummary({ companyId, from, to }) {
   // be left out of "Total Expense" for that reason, which read as if it had
   // gone missing even though it was still subtracted in Net Profit. Now
   // Total Expense and Net Profit both account for it the same way.
-  const totalExpenseAllIn = marketingSpend + totalShippingCost + otherExpenseTotal;
+  const totalExpenseAllIn = marketingSpend + totalShippingCost + channelFees.fees + otherExpenseTotal;
   const netProfit = revenue - cogs - totalExpenseAllIn;
   const margin = revenue ? (netProfit / revenue) * 100 : 0;
 
@@ -515,6 +516,12 @@ export async function getFinanceSummary({ companyId, from, to }) {
     shippingExpense: Math.round(shippingExpenseTotal),
     // Amazon + Shopify combined — what the "Shipping Cost" KPI card shows.
     totalShippingCost: Math.round(totalShippingCost),
+    // Amazon's commission and other fees per order. TCS/TDS is shown but not
+    // subtracted: it is tax already paid, claimed back when filing.
+    channelFees: Math.round(channelFees.fees),
+    channelFeeOrders: channelFees.orders,
+    channelOrders: channelFees.amazonOrders,
+    channelTaxWithheld: Math.round(channelFees.withheld),
     adSpend: Math.round(adSpend.spend),
     adSpendGst: Math.round(adSpend.gstAmount ?? adSpend.spend * AD_GST_RATE),
     adSpendWithGst: Math.round(adSpendWithGst),
@@ -566,7 +573,7 @@ function parseSummaryRange({ from, to }) {
 //
 //   Revenue
 //   − COGS                        = Gross Profit
-//   − Total Shipping Cost         = CM1  (contribution after variable fulfillment cost)
+//   − Shipping − Marketplace Fees = CM1  (contribution after variable selling cost)
 //   − Marketing Spend             = CM2  (contribution after variable acquisition cost)
 //   − Other (fixed) Expenses      = EBITDA
 //
@@ -580,9 +587,9 @@ export async function getUnitEconomics({ companyId, from, to }) {
     getNewCustomersCount({ companyId, from, to }),
   ]);
 
-  const { revenue, orders, cogs, grossProfit, totalShippingCost, marketingSpend, otherExpenses, netProfit, margin } = summary;
+  const { revenue, orders, cogs, grossProfit, totalShippingCost, channelFees, marketingSpend, otherExpenses, netProfit, margin } = summary;
 
-  const cm1 = grossProfit - totalShippingCost;
+  const cm1 = grossProfit - totalShippingCost - channelFees;
   const cm2 = cm1 - marketingSpend;
   const ebitda = cm2 - otherExpenses; // === netProfit, see comment above
 
@@ -601,6 +608,7 @@ export async function getUnitEconomics({ companyId, from, to }) {
     grossMargin: pct(grossProfit),
     totalShippingCost,
     shippingPerOrder: perOrder(totalShippingCost),
+    channelFees,
     cm1,
     cm1Margin: pct(cm1),
     marketingSpend,
@@ -616,6 +624,7 @@ export async function getUnitEconomics({ companyId, from, to }) {
       { stage: "COGS", value: -cogs },
       { stage: "Gross Profit", value: grossProfit, isSubtotal: true },
       { stage: "Shipping", value: -totalShippingCost },
+      { stage: "Amazon Fees", value: -channelFees },
       { stage: "CM1", value: cm1, isSubtotal: true },
       { stage: "Marketing", value: -marketingSpend },
       { stage: "CM2", value: cm2, isSubtotal: true },

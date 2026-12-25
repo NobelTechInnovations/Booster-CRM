@@ -30,19 +30,19 @@ async function fireOrderTrigger({ trigger, companyId, order, extra }) {
  * List orders ready for fulfillment in OMS
  */
 export async function getFulfillmentOrders(companyId, { page = 1, limit = 100 } = {}) {
-  const [orders, warehouses] = await Promise.all([
+  const [{ orders, hasMore }, warehouses] = await Promise.all([
     listPendingOrders(companyId, { page, limit }),
     listWarehouses({ companyId }),
   ]);
 
-  return { orders, warehouses };
+  return { orders, hasMore, warehouses };
 }
 
 /**
  * List orders that are already fulfilled (via Shopify or our shipping flow)
  */
 export async function getFulfilledOrders(companyId, { page = 1, limit = 200 } = {}) {
-  const orders = await listFulfilledOrders(companyId, { page, limit });
+  const { orders, hasMore } = await listFulfilledOrders(companyId, { page, limit });
 
   // labelDownloaded lives on the Shipment record (it's shipment-specific,
   // not order-specific — a re-shipped order gets a fresh label to print),
@@ -57,7 +57,7 @@ export async function getFulfilledOrders(companyId, { page = 1, limit = 200 } = 
     return { ...o, labelDownloaded: shipment?.labelDownloaded || false };
   });
 
-  return { orders: enriched };
+  return { orders: enriched, hasMore };
 }
 
 /**

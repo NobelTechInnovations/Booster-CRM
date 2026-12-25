@@ -3,6 +3,7 @@ import { listExpenses, listPurchases, getFinanceSummary } from "./finance.repo.j
 import { getAdSpendTotal } from "./ad-insight.repo.js";
 import { getCompany } from "./store.js";
 import { toNumber } from "./memory-store.js";
+import { orderChannelFees, orderShippingCost } from "../utils/amazon-finance.js";
 
 // The same "cancelled/voided/refunded/RTO" definition as isRevenueOrder
 // (order.repo.js) but for reports that show a RETURNED row rather than
@@ -283,13 +284,16 @@ async function profitLossReport({ companyId, from, to, channelId }) {
   const totalAdSpend = toNumber(adSpend?.spend);
   // Freight cost captured per-order at ship time (varies by destination/weight, so it's
   // tracked on the order rather than as a fixed per-SKU cost — see Inventory).
-  const totalShipping = revenueOrders.reduce((sum, o) => sum + toNumber(o.shippingCost), 0);
-  const netProfit = revenue - totalExpenses - totalPurchases - totalAdSpend - totalShipping;
+  // Amazon still charges for some cancelled and refunded orders.
+  const totalShipping = orders.filter((o) => isRevenueOrder(o) || o.channelFinance).reduce((sum, o) => sum + orderShippingCost(o), 0);
+  const channelFees = orders.reduce((sum, o) => sum + orderChannelFees(o), 0);
+  const netProfit = revenue - totalExpenses - totalPurchases - totalAdSpend - totalShipping - channelFees;
 
   const rows = [
     { line: "Revenue (Sales)", amount: round(revenue) },
     { line: "Cost of Goods (Purchases)", amount: round(-totalPurchases) },
     { line: "Shipping Cost", amount: round(-totalShipping) },
+    { line: "Amazon Fees", amount: round(-channelFees) },
     { line: "Operating Expenses", amount: round(-totalExpenses) },
     { line: "Ad Spend", amount: round(-totalAdSpend) },
     { line: "Net Profit", amount: round(netProfit) },
@@ -297,7 +301,7 @@ async function profitLossReport({ companyId, from, to, channelId }) {
 
   return {
     title: "Profit & Loss Report",
-    description: "Revenue minus COGS, shipping, operating expenses, and ad spend for the period.",
+    description: "Revenue minus COGS, shipping, Amazon fees, operating expenses, and ad spend for the period.",
     columns: [
       { key: "line", label: "Line Item" },
       { key: "amount", label: "Amount (₹)" },

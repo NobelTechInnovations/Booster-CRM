@@ -10,6 +10,7 @@ import { listSkuCosts } from "./sku-cost.repo.js";
 import { listAssetMappings, listAssets } from "./asset.repo.js";
 import { parseUtmFromOrder } from "../utils/utm.js";
 import { computeOrderStage, orderStageLabel } from "../utils/order-stage.js";
+import { amazonTransactionOrderId, compactAmazonTransaction, isRefundedByChannel, orderChannelFees, orderShippingCost, summarizeAmazonFinance } from "../utils/amazon-finance.js";
 
 // companyId is stored as Schema.Types.Mixed across these models, so the same id
 // can end up saved as a string or an ObjectId depending on the write path — a
@@ -256,12 +257,21 @@ function normalizeCustomer({ companyId, channelId, provider, shop, customer }) {
 // Amazon normalizers — orders in the SP-API Orders v2026-01-01 shape.
 const AMAZON_FULFILLMENT = { SHIPPED: "fulfilled", PARTIALLY_SHIPPED: "partial", CANCELLED: "cancelled" };
 
+// GST, delivery charge and discount inside the order total, where Amazon sent them.
+function amazonProceeds(order) {
+  const breakdowns = order.proceeds?.breakdowns;
+  if (!breakdowns?.length) return {};
+  const of = (type) => Math.abs(breakdowns.filter((entry) => entry.type === type).reduce((sum, entry) => sum + toNumber(entry.subtotal?.amount), 0));
+  return { totalTax: of("TAX"), totalShipping: of("SHIPPING"), totalDiscounts: of("DISCOUNT") };
+}
+
 function normalizeAmazonOrder({ companyId, channelId, shop, order }) {
   const status      = order.fulfillment?.fulfillmentStatus || "";
   const byAmazon    = order.fulfillment?.fulfilledBy === "AMAZON";
   const buyer       = order.buyer || {};
   const address     = order.recipient?.deliveryAddress;
   const total       = order.proceeds?.grandTotal;
+  const money       = amazonProceeds(order);
   const purchasedAt = toDate(order.createdTime);
   const isCancelled = status === "CANCELLED";
   // Buyer details stay out of raw: they're kept only in the fields that use them.
@@ -280,6 +290,7 @@ function normalizeAmazonOrder({ companyId, channelId, shop, order }) {
     tags:               ["Amazon", byAmazon ? "FBA" : "Seller fulfilled"],
     // Amazon leaves the total out of pending and cancelled orders.
     ...(total ? { currency: total.currencyCode, totalPrice: toNumber(total.amount), subtotalPrice: toNumber(total.amount) } : {}),
+    ...money,
     // Amazon collects cash on delivery itself, so it is never COD to chase here.
     isCOD:              false,
     codAmount:          0,
@@ -961,25 +972,51 @@ async function upsertAmazonOrders(records) {
   }
 }
 
-// Amazon order numbers this company already has from an import (saved as
-// "#123-…" with no channel). Those records stay as they are.
-async function importedAmazonOrderIds({ companyId, shop, orderIds }) {
-  if (!orderIds.length) return new Set();
+// Amazon orders this company already has from an import (saved by name, as
+// "#123-…"), by Amazon order number.
+async function importedAmazonOrders({ companyId, shop, orderIds }) {
+  const byId = new Map();
+  if (!orderIds.length) return byId;
   const rows = await SyncedOrder.find({
     companyId,
     provider: "amazon",
     shop: { $ne: shop },
-    name: { $in: orderIds.flatMap((orderId) => [orderId, `#${orderId}`]) },
-  }).select("name").lean();
-  return new Set(rows.map((row) => String(row.name).replace(/^#/, "")));
+    name: { $in: orderIds.flatMap((orderId) => [orderId, `#${orderId}`, `# ${orderId}`]) },
+  }).select("name channelId channelOrderId totalPrice totalTax totalShipping").sort({ totalPrice: -1, _id: 1 }).lean();
+  for (const row of rows) {
+    const orderId = String(row.name).replace(/^#\s*/, "");
+    byId.set(orderId, [...(byId.get(orderId) || []), row]);
+  }
+  return byId;
+}
+
+// Ties imported orders to their Amazon order. Only blanks are filled in:
+// amounts, items, customer and status stay as they were imported.
+async function linkImportedAmazonOrders({ channelId, orders, imported }) {
+  const updates = orders.flatMap((order) => {
+    const orderId = String(order.orderId);
+    const money = amazonProceeds(order);
+    return imported.get(orderId).map((row, index) => {
+      const $set = {};
+      if (!row.channelId) $set.channelId = channelId;
+      if (row.channelOrderId !== orderId) $set.channelOrderId = orderId;
+      // An order imported as two rows gets its tax and delivery charge once.
+      if (!index && !toNumber(row.totalTax) && money.totalTax) $set.totalTax = money.totalTax;
+      if (!index && row.totalShipping === undefined && money.totalShipping) $set.totalShipping = money.totalShipping;
+      return Object.keys($set).length ? { updateOne: { filter: { _id: row._id }, update: { $set } } } : null;
+    }).filter(Boolean);
+  });
+  if (updates.length) await SyncedOrder.bulkWrite(updates, { ordered: false });
+  return orders.length;
 }
 
 export async function saveSyncedAmazonData({ companyId, channelId, shop, orders = [], products = [] }) {
   const normProds = products.map((p) => normalizeAmazonProduct({ companyId, channelId, shop, listing: p })).filter((p) => p.externalId && p.title);
   const imported  = isMongoConnected()
-    ? await importedAmazonOrderIds({ companyId, shop, orderIds: orders.map((o) => String(o.orderId)) })
-    : new Set();
+    ? await importedAmazonOrders({ companyId, shop, orderIds: orders.map((o) => String(o.orderId)) })
+    : new Map();
   const fresh      = orders.filter((o) => !imported.has(String(o.orderId)));
+  const linked     = await linkImportedAmazonOrders({ channelId, orders: orders.filter((o) => imported.has(String(o.orderId))), imported });
   const normOrders = fresh.map((o) => normalizeAmazonOrder({ companyId, channelId, shop, order: o }));
   const customers  = new Map(fresh.map((o) => normalizeAmazonCustomer({ companyId, channelId, shop, order: o })).filter(Boolean).map((c) => [c.externalId, definedOnly(c)]));
   const normCusts  = [...customers.values()];
@@ -996,7 +1033,49 @@ export async function saveSyncedAmazonData({ companyId, channelId, shop, orders 
     for (const c of normCusts)  memory.customers.set(`${companyId}:${channelId}:${c.externalId}`, clone(c));
   }
 
-  return { orders: normOrders, products: normProds, customers: normCusts };
+  return { orders: normOrders, products: normProds, customers: normCusts, linked };
+}
+
+// Saves what Amazon charged on each order. Every transaction is kept by its id,
+// so reading the same period twice never counts anything twice.
+export async function saveAmazonFinances({ companyId, channelId, transactions }) {
+  if (!isMongoConnected()) return 0;
+  const byOrder = new Map();
+  for (const transaction of transactions) {
+    const orderId = amazonTransactionOrderId(transaction);
+    if (orderId) byOrder.set(orderId, [...(byOrder.get(orderId) || []), compactAmazonTransaction(transaction)]);
+  }
+  if (!byOrder.size) return 0;
+
+  const orderIds = [...byOrder.keys()];
+  const rows = await SyncedOrder.find({
+    companyId,
+    channelId,
+    $or: [{ externalId: { $in: orderIds } }, { channelOrderId: { $in: orderIds } }],
+  }).select("externalId channelOrderId totalPrice channelFinance").sort({ totalPrice: -1, _id: 1 }).lean();
+
+  // One Amazon order imported as two rows: its costs go on one of them only.
+  const rowFor = new Map();
+  for (const row of rows) {
+    const orderId = row.channelOrderId || row.externalId;
+    const current = rowFor.get(orderId);
+    if (!current || (!current.channelFinance && row.channelFinance)) rowFor.set(orderId, row);
+  }
+
+  const updates = [...rowFor].map(([orderId, row]) => {
+    const kept = new Map((row.channelFinance?.transactions || []).map((entry) => [entry.id, entry]));
+    for (const entry of byOrder.get(orderId)) kept.set(entry.id, entry);
+    const all = [...kept.values()];
+    return { updateOne: { filter: { _id: row._id }, update: { $set: { channelFinance: { ...summarizeAmazonFinance(all), transactions: all, updatedAt: new Date() } } } } };
+  });
+  if (updates.length) await SyncedOrder.bulkWrite(updates, { ordered: false });
+  return updates.length;
+}
+
+export async function getOldestChannelOrderDate({ companyId, channelId }) {
+  if (!isMongoConnected()) return null;
+  const order = await SyncedOrder.findOne({ companyId, channelId, shopifyCreatedAt: { $ne: null } }).sort({ shopifyCreatedAt: 1 }).select("shopifyCreatedAt").lean();
+  return order?.shopifyCreatedAt || null;
 }
 
 // Syncs only fetch what changed, so totals come from everything saved so far.
@@ -1141,8 +1220,12 @@ function publicSyncedRecord(record, channels = []) {
   // Panel-only order stage badge — see order-stage.js. Computed at read time
   // (not stored) so it's always in sync with whatever fields actually drove
   // it, with no separate write path to keep consistent or ever go stale.
-  copy.stage = computeOrderStage(copy);
+  copy.stage = isRefundedByChannel(copy) && !copy.cancelledAt ? "refunded" : computeOrderStage(copy);
 
+  if (copy.channelFinance) {
+    copy.shippingCost = orderShippingCost(copy);
+    delete copy.channelFinance.transactions;
+  }
   delete copy.raw;
   return copy.totalPrice !== undefined ? applyManualAdjustments(copy) : copy;
 }
@@ -1169,21 +1252,25 @@ export async function listCommerceRecords({ companyId, resource, page = 1, limit
   if (isMongoConnected()) {
     const [records, channels] = await Promise.all([
       model.find({ companyId })
-        .sort(resource === "orders" ? { shopifyCreatedAt: -1 } : { updatedAt: -1 })
+        // _id keeps the order steady between pages when dates are equal.
+        .sort(resource === "orders" ? { shopifyCreatedAt: -1, _id: -1 } : { updatedAt: -1, _id: -1 })
         .skip((page - 1) * limit)
         .limit(limit)
         .lean(),
       Channel.find({ companyId }).lean(),
     ]);
-    return deduplicateRecords(records.map((r) => publicSyncedRecord(r, channels)));
+    return { records: deduplicateRecords(records.map((r) => publicSyncedRecord(r, channels))), hasMore: records.length === limit };
   }
 
   const channels = [...memory.channels.values()].filter((ch) => String(ch.companyId) === String(companyId));
-  return deduplicateRecords(
-    [...memoryMap.values()]
-      .filter((r) => String(r.companyId) === String(companyId))
-      .map((r) => publicSyncedRecord(r, channels)),
-  );
+  return {
+    records: deduplicateRecords(
+      [...memoryMap.values()]
+        .filter((r) => String(r.companyId) === String(companyId))
+        .map((r) => publicSyncedRecord(r, channels)),
+    ),
+    hasMore: false,
+  };
 }
 
 export async function getCommerceRecordForUpdate({ companyId, resource, recordId }) {
@@ -1253,13 +1340,13 @@ export async function listPendingOrders(companyId, { page = 1, limit = 100 } = {
       // actionable here too.
       migratedToOrderId: null,
     })
-      .sort({ shopifyCreatedAt: -1 })
+      .sort({ shopifyCreatedAt: -1, _id: -1 })
       .skip((page - 1) * limit)
       .limit(limit)
       .lean();
-    return deduplicateRecords(orders);
+    return { orders: deduplicateRecords(orders), hasMore: orders.length === limit };
   }
-  return deduplicateRecords(
+  const orders = deduplicateRecords(
     [...memory.orders.values()]
       .filter((o) =>
         String(o.companyId) === String(companyId) &&
@@ -1271,6 +1358,7 @@ export async function listPendingOrders(companyId, { page = 1, limit = 100 } = {
       )
       .sort((a, b) => new Date(b.shopifyCreatedAt || 0) - new Date(a.shopifyCreatedAt || 0)),
   );
+  return { orders, hasMore: false };
 }
 
 export async function listFulfilledOrders(companyId, { page = 1, limit = 200 } = {}) {
@@ -1282,13 +1370,13 @@ export async function listFulfilledOrders(companyId, { page = 1, limit = 200 } =
         { omsStatus: "shipped" },
       ],
     })
-      .sort({ shopifyCreatedAt: -1 })
+      .sort({ shopifyCreatedAt: -1, _id: -1 })
       .skip((page - 1) * limit)
       .limit(limit)
       .lean();
-    return deduplicateRecords(orders);
+    return { orders: deduplicateRecords(orders), hasMore: orders.length === limit };
   }
-  return deduplicateRecords(
+  const orders = deduplicateRecords(
     [...memory.orders.values()]
       .filter((o) =>
         String(o.companyId) === String(companyId) &&
@@ -1296,6 +1384,7 @@ export async function listFulfilledOrders(companyId, { page = 1, limit = 200 } =
       )
       .sort((a, b) => new Date(b.shopifyCreatedAt || 0) - new Date(a.shopifyCreatedAt || 0)),
   );
+  return { orders, hasMore: false };
 }
 
 export async function listActiveShipmentOrders(companyId) {
@@ -1434,7 +1523,7 @@ function computeOrderCost(order, { buyingPriceBySku, packagingCostBySku, priceAt
     const pp = packagingCostBySku.get(item.sku) || 0;
     cost += (bp + pp) * qty;
   }
-  return cost;
+  return order.provider === "amazon" ? cost + orderShippingCost(order) + orderChannelFees(order) : cost;
 }
 
 export async function getDashboardSummary(companyId, { period } = {}) {
@@ -1701,6 +1790,7 @@ export function isRevenueOrder(order) {
     && order.financialStatus !== "voided"
     && order.financialStatus !== "refunded"
     && !order.isRTO
+    && !isRefundedByChannel(order)
     // A draft isn't a committed sale — it's never even reached Shopify —
     // so it can't count toward revenue until it's finalized.
     && !order.isDraft
@@ -1895,8 +1985,22 @@ export async function getSalesTotal({ companyId, from, to }) {
 export async function getShippingCostTotal({ companyId, from, to }) {
   const { orders } = await getOrdersInRange({ companyId, from, to });
   return orders
-    .filter((o) => !o.cancelledAt && o.provider === "amazon")
-    .reduce((sum, o) => sum + toNumber(o.shippingCost), 0);
+    .filter((o) => o.provider === "amazon" && (!o.cancelledAt || o.channelFinance))
+    .reduce((sum, o) => sum + orderShippingCost(o), 0);
+}
+
+// Commission, other marketplace fees and part refunds Amazon took per order.
+// Cancelled and refunded orders count too: Amazon can still charge for those.
+export async function getChannelFeesTotal({ companyId, from, to }) {
+  const { orders } = await getOrdersInRange({ companyId, from, to });
+  const charged = orders.filter((o) => o.channelFinance);
+  const total = (pick) => charged.reduce((sum, o) => sum + toNumber(pick(o)), 0);
+  return {
+    fees:        total(orderChannelFees),
+    withheld:    total((o) => o.channelFinance.withheld),
+    orders:      charged.length,
+    amazonOrders: orders.filter((o) => o.provider === "amazon" && !o.cancelledAt).length,
+  };
 }
 
 // The order rows behind getShippingCostTotal — powers the Finance tab's
@@ -1907,7 +2011,11 @@ export async function getShippingCostTotal({ companyId, from, to }) {
 export async function listOrdersWithShippingCost({ companyId, from, to }) {
   const { orders } = await getOrdersInRange({ companyId, from, to });
   return orders
-    .filter((o) => !o.cancelledAt && o.provider === "amazon")
+    .filter((o) => o.provider === "amazon" && (!o.cancelledAt || o.channelFinance))
+    .map(({ raw: _raw, ...o }) => {
+      const fromAmazon = o.shippingCostSource !== "manual" && o.channelFinance?.shipping > 0;
+      return { ...o, shippingCost: orderShippingCost(o), shippingCostSource: fromAmazon ? "auto" : o.shippingCostSource };
+    })
     .sort((a, b) => new Date(b.shopifyCreatedAt) - new Date(a.shopifyCreatedAt));
 }
 
@@ -2010,7 +2118,7 @@ export async function updateOrderFulfillmentAssignment({ companyId, orderId, ass
 export async function getRefundedRevenueTotal({ companyId, from, to }) {
   const { orders } = await getOrdersInRange({ companyId, from, to });
   return orders
-    .filter((o) => o.cancelledAt || o.financialStatus === "refunded" || o.financialStatus === "voided" || o.isRTO)
+    .filter((o) => o.cancelledAt || o.financialStatus === "refunded" || o.financialStatus === "voided" || o.isRTO || isRefundedByChannel(o))
     .reduce((sum, o) => sum + toNumber(o.totalPrice), 0);
 }
 
@@ -2020,8 +2128,8 @@ export async function getRefundedRevenueTotal({ companyId, from, to }) {
 export async function listRefundedOrders({ companyId, from, to }) {
   const { orders } = await getOrdersInRange({ companyId, from, to });
   return orders
-    .filter((o) => o.cancelledAt || o.financialStatus === "refunded" || o.financialStatus === "voided" || o.isRTO)
-    .map((o) => ({ ...o, returnReason: o.isRTO ? "rto" : (o.cancelledAt ? "cancelled" : o.financialStatus) }))
+    .filter((o) => o.cancelledAt || o.financialStatus === "refunded" || o.financialStatus === "voided" || o.isRTO || isRefundedByChannel(o))
+    .map((o) => ({ ...o, returnReason: o.isRTO ? "rto" : (o.cancelledAt ? "cancelled" : isRefundedByChannel(o) ? "refunded" : o.financialStatus) }))
     .sort((a, b) => new Date(b.cancelledAt || b.shopifyCreatedAt) - new Date(a.cancelledAt || a.shopifyCreatedAt));
 }
 
@@ -2058,7 +2166,7 @@ export async function getMfgCostTotal({ companyId, from, to }) {
 // ─── Product Mappings ─────────────────────────────────────────────────────────
 
 export async function listProductMappingOptions(companyId) {
-  const products = await listCommerceRecords({ companyId, resource: "products" });
+  const { records: products } = await listCommerceRecords({ companyId, resource: "products", limit: 5000 });
   return (products || []).flatMap((product) =>
     (product.variants?.length ? product.variants : [{ sku: "", externalId: "", title: "" }]).map((variant) => ({
       provider:      product.provider,

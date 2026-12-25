@@ -136,6 +136,12 @@ const channelSchema = new mongoose.Schema(
       note:        String,
       // Amazon: next sync asks for orders changed after this moment
       ordersCursor: Date,
+      // Amazon: order history is read backwards to here, fees forwards to here.
+      // The step is how many days one request covers.
+      historyCursor:   Date,
+      historyStepDays: Number,
+      financeCursor:   Date,
+      financeStepDays: Number,
     },
 
     // Sales channel metrics

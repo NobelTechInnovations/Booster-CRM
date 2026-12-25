@@ -12,7 +12,7 @@ fulfillmentRoutes.get(
   requireAuth,
   asyncHandler(async (req, res) => {
     const page = Number(req.query.page || 1);
-    const limit = Number(req.query.limit || 100);
+    const limit = Math.min(200, Number(req.query.limit) || 100);
 
     const result = await getFulfillmentOrders(req.auth.companyId, { page, limit });
     res.json(result);
@@ -25,7 +25,7 @@ fulfillmentRoutes.get(
   requireAuth,
   asyncHandler(async (req, res) => {
     const page = Number(req.query.page || 1);
-    const limit = Number(req.query.limit || 200);
+    const limit = Math.min(200, Number(req.query.limit) || 200);
     const result = await getFulfilledOrders(req.auth.companyId, { page, limit });
     res.json(result);
   }),

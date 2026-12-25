@@ -456,14 +456,14 @@ function OverviewTab({ range, groupBy, summary, analytics, trend, economics, isL
           calc="Sum of (SKU buying price × qty sold) for line items in this range, using prices set in Inventory & Costing. SKUs with no cost set contribute ₹0 — never a guess."
         />
       </div>
-      <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-5">
+      <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
         <KpiTile
           label="Total Expense"
           value={formatMoney(summary?.expenses, currency)}
-          sub={`₹${(summary?.marketingSpend ?? 0).toLocaleString("en-IN")} marketing + ₹${(summary?.totalShippingCost ?? 0).toLocaleString("en-IN")} shipping + ₹${(summary?.otherExpenses ?? 0).toLocaleString("en-IN")} other`}
+          sub={`₹${(summary?.marketingSpend ?? 0).toLocaleString("en-IN")} marketing + ₹${(summary?.totalShippingCost ?? 0).toLocaleString("en-IN")} shipping + ₹${(summary?.channelFees ?? 0).toLocaleString("en-IN")} Amazon fees + ₹${(summary?.otherExpenses ?? 0).toLocaleString("en-IN")} other`}
           tone="slate" icon={Wallet}
           onClick={() => onNavigate("expenses")}
-          calc="Marketing Spend + Shipping Cost (the full figure — Amazon's real per-order fee plus Shopify's wallet recharge) + Other Expenses. This is everything actually subtracted in Net Profit below. Amazon's shipping fee isn't a row in the Expense ledger — it's a real figure captured directly on each order — so it won't appear if you total the Expenses tab by hand; it's included here so this card matches Net Profit exactly."
+          calc="Marketing Spend + Shipping Cost (the full figure — Amazon's real per-order fee plus Shopify's wallet recharge) + Amazon Fees + Other Expenses. This is everything actually subtracted in Net Profit below. Amazon's shipping and fees aren't rows in the Expense ledger — they are real figures captured directly on each order — so they won't appear if you total the Expenses tab by hand; they're included here so this card matches Net Profit exactly."
         />
         <KpiTile
           label="Marketing Spend" value={formatMoney(summary?.marketingSpend, currency)} sub={`${summary?.marketingExpenseCount ?? 0} entries · logged expenses only`} tone="indigo" icon={Megaphone}
@@ -473,12 +473,17 @@ function OverviewTab({ range, groupBy, summary, analytics, trend, economics, isL
         <KpiTile
           label="Shipping Cost" value={formatMoney(summary?.totalShippingCost, currency)} sub="Amazon per-order + Shopify wallet recharge" tone="blue" icon={Truck}
           onClick={toggleShipping}
-          calc={`Amazon: real per-order shipping fee, fixed at import (₹${(summary?.shippingCost ?? 0).toLocaleString("en-IN", { minimumFractionDigits: 2 })}). Shopify ships through a prepaid courier wallet — the courier deducts per shipment, so there's no clean per-order figure — its cost instead comes from every "Shipping" category Expense (wallet recharge amounts you log manually, ₹${(summary?.shippingExpense ?? 0).toLocaleString("en-IN", { minimumFractionDigits: 2 })}, ${summary?.shippingExpenseCount ?? 0} entries). Both pieces together are what's inside Total Expense and Net Profit — counted exactly once each, nothing here is added twice.`}
+          calc={`Amazon: real per-order shipping fee, from Amazon's own records or as imported (₹${(summary?.shippingCost ?? 0).toLocaleString("en-IN", { minimumFractionDigits: 2 })}). Shopify ships through a prepaid courier wallet — the courier deducts per shipment, so there's no clean per-order figure — its cost instead comes from every "Shipping" category Expense (wallet recharge amounts you log manually, ₹${(summary?.shippingExpense ?? 0).toLocaleString("en-IN", { minimumFractionDigits: 2 })}, ${summary?.shippingExpenseCount ?? 0} entries). Both pieces together are what's inside Total Expense and Net Profit — counted exactly once each, nothing here is added twice.`}
         />
         <KpiTile
           label="Other Expenses" value={formatMoney(summary?.otherExpenses, currency)} sub={`${summary?.otherExpenseCount ?? 0} entries · not marketing or shipping`} tone="rose" icon={Receipt}
           onClick={() => onNavigate("expenses", "other")}
           calc="Sum of every manually-logged Expense that is NOT tagged 'marketing' and NOT tagged 'shipping' — those two already have their own cards above, so they're excluded here instead of being shown twice."
+        />
+        <KpiTile
+          label="Amazon Fees" value={formatMoney(summary?.channelFees, currency)}
+          sub={`${summary?.channelFeeOrders ?? 0} of ${summary?.channelOrders ?? 0} Amazon orders have fees`} tone="amber" icon={Receipt}
+          calc={`Commission, closing and other fees Amazon took on orders in this range, with the GST on them, plus part refunds. Shipping charged by Amazon is in Shipping Cost instead. Tax Amazon withheld (TCS/TDS, ₹${(summary?.channelTaxWithheld ?? 0).toLocaleString("en-IN")}) is not subtracted, because you claim it back when filing. New orders get their fees up to two days later. If you also log Amazon's fees as an Expense, they count twice.`}
         />
         <KpiTile
           label="Refunded/Returned Revenue"
@@ -497,7 +502,7 @@ function OverviewTab({ range, groupBy, summary, analytics, trend, economics, isL
           sub={`${summary?.margin ?? 0}% margin`}
           tone={Number(summary?.netProfit) >= 0 ? "green" : "rose"}
           icon={Number(summary?.netProfit) >= 0 ? TrendingUp : TrendingDown}
-          calc="Total Revenue − Inventory Purchases − Total Expense (Marketing + Shipping Cost + Other Expenses, the same number shown on that card above). Meta's live API spend is not subtracted here — only what you've logged as actually paid counts. Margin = Net Profit ÷ Revenue."
+          calc="Total Revenue − Inventory Purchases − Total Expense (Marketing + Shipping Cost + Amazon Fees + Other Expenses, the same number shown on that card above). Meta's live API spend is not subtracted here — only what you've logged as actually paid counts. Margin = Net Profit ÷ Revenue."
         />
         <KpiTile
           label="Avg Order Value" value={formatMoney(analytics?.totals?.aov, currency)} sub={groupBy} tone="blue" icon={ChartNoAxesCombined}
@@ -707,7 +712,7 @@ function OverviewTab({ range, groupBy, summary, analytics, trend, economics, isL
               value={formatMoney(economics?.cm1, currency)}
               sub={`${economics?.cm1Margin ?? 0}% of revenue`}
               tone={Number(economics?.cm1) >= 0 ? "green" : "rose"} icon={Layers}
-              calc="Gross Profit (Revenue − COGS) − Total Shipping Cost. What's left after making and shipping the product, before spending anything to acquire the sale."
+              calc="Gross Profit (Revenue − COGS) − Total Shipping Cost − Amazon Fees. What's left after making, selling and shipping the product, before spending anything to acquire the sale."
             />
             <KpiTile
               label="CM2 (after marketing)"
@@ -747,7 +752,7 @@ function OverviewTab({ range, groupBy, summary, analytics, trend, economics, isL
           </ChartViewport>
           </div>
           <p className="mt-2 text-xs text-[var(--muted)]">
-            Revenue → COGS → Gross Profit → Shipping → CM1 → Marketing → CM2 → Other Opex → EBITDA. Indigo bars are running subtotals; green/red bars are the revenue and cost lines that produce them.
+            Revenue → COGS → Gross Profit → Shipping → Amazon Fees → CM1 → Marketing → CM2 → Other Opex → EBITDA. Indigo bars are running subtotals; green/red bars are the revenue and cost lines that produce them.
           </p>
         </CardContent>
       </Card>
